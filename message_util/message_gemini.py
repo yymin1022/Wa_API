@@ -157,20 +157,28 @@ def save_history_from_cache(room: str, persona: str):
     if cache_key not in chat_histories:
         return
     file_path = get_history_file_path(room, persona)
+    tmp_path = f"{file_path}.tmp"
     try:
         serialized = []
         for h in chat_histories[cache_key]["history"]:
-            h_dict = h.model_dump(exclude_none=True)
+            h_dict = h.model_dump(mode="json", exclude_none=True)
             if "parts" in h_dict:
                 for part in h_dict["parts"]:
                     if "inline_data" in part:
                         part.clear()
                         part["text"] = "[📎 이미지 첨부됨]"
             serialized.append(h_dict)
-            
-        with open(file_path, "w", encoding="utf-8") as f:
-            json.dump(serialized, f, ensure_ascii=False, indent=4)
+
+        json_payload = json.dumps(serialized, ensure_ascii=False, indent=4)
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(json_payload)
+        os.replace(tmp_path, file_path)
     except Exception as e:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         print(f"[Gemini Save Error] Failed to save history for {cache_key}: {e}")
 
 def evict_expired_histories():
@@ -313,10 +321,15 @@ def get_gemini_result(instruction: str, tools: list, message: str, history: list
         contents = temp_contents
     )
 
-    # API call succeeded, commit user message and model response to history
-    model_content = gemini_response.candidates[0].content
-    if not model_content.role:
-        model_content.role = "model"
+    reply_text = gemini_response.text.strip()
+    # Strip any accidental recipient tag generated from previous conversation context
+    reply_text = re.sub(r"^\[.*?에게 한 답변\]\s*", "", reply_text).strip()
+
+    # API call succeeded, commit user message and text-only model response to history
+    model_content = types.Content(
+        role="model",
+        parts=[types.Part(text=reply_text)]
+    )
 
     history.append(user_content)
     history.append(model_content)
@@ -324,10 +337,7 @@ def get_gemini_result(instruction: str, tools: list, message: str, history: list
     # Rotate history in pairs
     rotate_gemini_history(history)
 
-    reply_text = gemini_response.text.strip()
-    # Strip any accidental recipient tag generated from previous conversation context
-    reply_text = re.sub(r"^\[.*?에게 한 답변\]\s*", "", reply_text)
-    return reply_text.strip()
+    return reply_text
 
 
 def message_gemini_child(message, sender, room, images: List[str] = None, reply_message: Optional[ReplyMessage] = None):

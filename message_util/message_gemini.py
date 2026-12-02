@@ -34,6 +34,7 @@ GEMINI_MODEL_THINKING_LEVEL = os.environ.get("GEMINI_MODEL_THINKING_LEVEL", "").
 GEMINI_ENABLE_GOOGLE_SEARCH = _parse_bool_env("GEMINI_ENABLE_GOOGLE_SEARCH", True)
 GEMINI_MAX_HISTORY_LENGTH = int(os.environ.get("GEMINI_MAX_HISTORY_LENGTH", 4))
 CACHE_EXPIRATION_SECONDS = int(os.environ.get("GEMINI_CACHE_EXPIRATION_SECONDS", 600)) # Default 10 minutes
+GEMINI_ERROR_REPLY = "죄송합니다. 일시적인 오류로 답변을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요."
 
 genai_system_instruction_child = """
     당신은 대한민국의 초등학생입니다.
@@ -277,6 +278,23 @@ def build_generate_config(instruction: str, tools: list) -> types.GenerateConten
     return types.GenerateContentConfig(**config_kwargs)
 
 
+def _extract_finish_reason(gemini_response: types.GenerateContentResponse) -> str:
+    """Extract the primary candidate finish_reason for diagnostic logging."""
+    if not gemini_response.candidates:
+        return "NO_CANDIDATES"
+    finish_reason = gemini_response.candidates[0].finish_reason
+    return str(finish_reason) if finish_reason is not None else "UNKNOWN"
+
+
+def _extract_reply_text(gemini_response: types.GenerateContentResponse) -> str:
+    """Extract and sanitize text reply from response, returning empty string when absent."""
+    raw_text = gemini_response.text
+    if not raw_text:
+        return ""
+    cleaned = re.sub(r"^\[.*?에게 한 답변\]\s*", "", raw_text.strip())
+    return cleaned.strip()
+
+
 def get_gemini_result(instruction: str, tools: list, message: str, history: list, sender: str, images: List[str] = None, reply_message: Optional[ReplyMessage] = None):
     parts = []
 
@@ -315,15 +333,26 @@ def get_gemini_result(instruction: str, tools: list, message: str, history: list
     config = build_generate_config(instruction, tools)
 
     # If the model call fails, the persistent history list is not altered
-    gemini_response = genai_client.models.generate_content(
-        model = GEMINI_MODEL_NAME,
-        config = config,
-        contents = temp_contents
-    )
+    start_time = time.monotonic()
+    try:
+        gemini_response = genai_client.models.generate_content(
+            model = GEMINI_MODEL_NAME,
+            config = config,
+            contents = temp_contents
+        )
+    except Exception as e:
+        elapsed = time.monotonic() - start_time
+        print(f"[Gemini API Error] model={GEMINI_MODEL_NAME}, elapsed={elapsed:.2f}s, error={e}")
+        return GEMINI_ERROR_REPLY
 
-    reply_text = gemini_response.text.strip()
-    # Strip any accidental recipient tag generated from previous conversation context
-    reply_text = re.sub(r"^\[.*?에게 한 답변\]\s*", "", reply_text).strip()
+    elapsed = time.monotonic() - start_time
+    reply_text = _extract_reply_text(gemini_response)
+    if not reply_text:
+        finish_reason = _extract_finish_reason(gemini_response)
+        print(f"[Gemini Empty Response] model={GEMINI_MODEL_NAME}, elapsed={elapsed:.2f}s, finish_reason={finish_reason}")
+        return GEMINI_ERROR_REPLY
+
+    print(f"[Gemini Response] model={GEMINI_MODEL_NAME}, elapsed={elapsed:.2f}s")
 
     # API call succeeded, commit user message and text-only model response to history
     model_content = types.Content(

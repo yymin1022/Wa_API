@@ -14,13 +14,27 @@ from PIL import Image, ImageOps
 from models import ReplyMessage, WaMessage
 
 
+def _parse_bool_env(env_name: str, default: bool) -> bool:
+    """Parse a boolean environment variable, returning default when unset or invalid."""
+    raw_value = os.environ.get(env_name, "").strip().lower()
+    if not raw_value:
+        return default
+    if raw_value in ("true", "1", "yes", "on"):
+        return True
+    if raw_value in ("false", "0", "no", "off"):
+        return False
+    print(f"[Gemini Config Warning] Invalid boolean for {env_name}: {raw_value!r}")
+    return default
+
+
 dotenv.load_dotenv()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "gemini_api_key")
-GEMINI_MODEL_NAME = os.environ.get("GEMINI_MODEL_NAME", "gemini-2.5-flash")
-GEMINI_MODEL_TEMPERATURE = float(os.environ.get("GEMINI_MODEL_TEMPERATURE", 0.5))
-GEMINI_MODEL_THINKING_BUDGET = int(os.environ.get("GEMINI_MODEL_THINKING_BUDGET", 256))
+GEMINI_MODEL_NAME = os.environ.get("GEMINI_MODEL_NAME", "gemini-3.5-flash-lite")
+GEMINI_MODEL_THINKING_LEVEL = os.environ.get("GEMINI_MODEL_THINKING_LEVEL", "").strip()
+GEMINI_ENABLE_GOOGLE_SEARCH = _parse_bool_env("GEMINI_ENABLE_GOOGLE_SEARCH", True)
 GEMINI_MAX_HISTORY_LENGTH = int(os.environ.get("GEMINI_MAX_HISTORY_LENGTH", 4))
 CACHE_EXPIRATION_SECONDS = int(os.environ.get("GEMINI_CACHE_EXPIRATION_SECONDS", 600)) # Default 10 minutes
+GEMINI_ERROR_REPLY = "죄송합니다. 일시적인 오류로 답변을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요."
 
 genai_system_instruction_child = """
     당신은 대한민국의 초등학생입니다.
@@ -78,6 +92,7 @@ genai_system_instruction_smart = """
 genai_grounding_tool = types.Tool(
     google_search = types.GoogleSearch()
 )
+genai_tools = [genai_grounding_tool] if GEMINI_ENABLE_GOOGLE_SEARCH else []
 
 genai_client = genai.Client(api_key = GEMINI_API_KEY)
 
@@ -143,20 +158,28 @@ def save_history_from_cache(room: str, persona: str):
     if cache_key not in chat_histories:
         return
     file_path = get_history_file_path(room, persona)
+    tmp_path = f"{file_path}.tmp"
     try:
         serialized = []
         for h in chat_histories[cache_key]["history"]:
-            h_dict = h.model_dump(exclude_none=True)
+            h_dict = h.model_dump(mode="json", exclude_none=True)
             if "parts" in h_dict:
                 for part in h_dict["parts"]:
                     if "inline_data" in part:
                         part.clear()
                         part["text"] = "[📎 이미지 첨부됨]"
             serialized.append(h_dict)
-            
-        with open(file_path, "w", encoding="utf-8") as f:
-            json.dump(serialized, f, ensure_ascii=False, indent=4)
+
+        json_payload = json.dumps(serialized, ensure_ascii=False, indent=4)
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(json_payload)
+        os.replace(tmp_path, file_path)
     except Exception as e:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         print(f"[Gemini Save Error] Failed to save history for {cache_key}: {e}")
 
 def evict_expired_histories():
@@ -231,6 +254,47 @@ def message_gemini(wa_message: WaMessage):
     return None
 
 
+def build_thinking_config() -> Optional[types.ThinkingConfig]:
+    """Build ThinkingConfig from env settings, returning None to use the model default."""
+    if not GEMINI_MODEL_THINKING_LEVEL:
+        return None
+    try:
+        return types.ThinkingConfig(thinking_level=GEMINI_MODEL_THINKING_LEVEL)
+    except Exception as e:
+        print(f"[Gemini Config Warning] Invalid GEMINI_MODEL_THINKING_LEVEL ({GEMINI_MODEL_THINKING_LEVEL!r}): {e}")
+        return None
+
+
+def build_generate_config(instruction: str, tools: list) -> types.GenerateContentConfig:
+    """Build GenerateContentConfig from active env configuration."""
+    config_kwargs = {
+        "system_instruction": instruction,
+    }
+    thinking_config = build_thinking_config()
+    if thinking_config is not None:
+        config_kwargs["thinking_config"] = thinking_config
+    if tools:
+        config_kwargs["tools"] = tools
+    return types.GenerateContentConfig(**config_kwargs)
+
+
+def _extract_finish_reason(gemini_response: types.GenerateContentResponse) -> str:
+    """Extract the primary candidate finish_reason for diagnostic logging."""
+    if not gemini_response.candidates:
+        return "NO_CANDIDATES"
+    finish_reason = gemini_response.candidates[0].finish_reason
+    return str(finish_reason) if finish_reason is not None else "UNKNOWN"
+
+
+def _extract_reply_text(gemini_response: types.GenerateContentResponse) -> str:
+    """Extract and sanitize text reply from response, returning empty string when absent."""
+    raw_text = gemini_response.text
+    if not raw_text:
+        return ""
+    cleaned = re.sub(r"^\[.*?에게 한 답변\]\s*", "", raw_text.strip())
+    return cleaned.strip()
+
+
 def get_gemini_result(instruction: str, tools: list, message: str, history: list, sender: str, images: List[str] = None, reply_message: Optional[ReplyMessage] = None):
     parts = []
 
@@ -266,24 +330,35 @@ def get_gemini_result(instruction: str, tools: list, message: str, history: list
     # Temporarily append new user message to query the model without mutating persistent history yet
     temp_contents = history + [user_content]
 
-    config = types.GenerateContentConfig(
-        system_instruction = instruction,
-        temperature = GEMINI_MODEL_TEMPERATURE,
-        thinking_config = types.ThinkingConfig(thinking_budget = GEMINI_MODEL_THINKING_BUDGET),
-        tools = tools
-    )
+    config = build_generate_config(instruction, tools)
 
     # If the model call fails, the persistent history list is not altered
-    gemini_response = genai_client.models.generate_content(
-        model = GEMINI_MODEL_NAME,
-        config = config,
-        contents = temp_contents
-    )
+    start_time = time.monotonic()
+    try:
+        gemini_response = genai_client.models.generate_content(
+            model = GEMINI_MODEL_NAME,
+            config = config,
+            contents = temp_contents
+        )
+    except Exception as e:
+        elapsed = time.monotonic() - start_time
+        print(f"[Gemini API Error] model={GEMINI_MODEL_NAME}, elapsed={elapsed:.2f}s, error={e}")
+        return GEMINI_ERROR_REPLY
 
-    # API call succeeded, commit user message and model response to history
-    model_content = gemini_response.candidates[0].content
-    if not model_content.role:
-        model_content.role = "model"
+    elapsed = time.monotonic() - start_time
+    reply_text = _extract_reply_text(gemini_response)
+    if not reply_text:
+        finish_reason = _extract_finish_reason(gemini_response)
+        print(f"[Gemini Empty Response] model={GEMINI_MODEL_NAME}, elapsed={elapsed:.2f}s, finish_reason={finish_reason}")
+        return GEMINI_ERROR_REPLY
+
+    print(f"[Gemini Response] model={GEMINI_MODEL_NAME}, elapsed={elapsed:.2f}s")
+
+    # API call succeeded, commit user message and text-only model response to history
+    model_content = types.Content(
+        role="model",
+        parts=[types.Part(text=reply_text)]
+    )
 
     history.append(user_content)
     history.append(model_content)
@@ -291,10 +366,7 @@ def get_gemini_result(instruction: str, tools: list, message: str, history: list
     # Rotate history in pairs
     rotate_gemini_history(history)
 
-    reply_text = gemini_response.text.strip()
-    # Strip any accidental recipient tag generated from previous conversation context
-    reply_text = re.sub(r"^\[.*?에게 한 답변\]\s*", "", reply_text)
-    return reply_text.strip()
+    return reply_text
 
 
 def message_gemini_child(message, sender, room, images: List[str] = None, reply_message: Optional[ReplyMessage] = None):
@@ -302,7 +374,7 @@ def message_gemini_child(message, sender, room, images: List[str] = None, reply_
         return "왜 불러?"
     history_list = load_history_to_cache(room, "child")
 
-    reply = get_gemini_result(genai_system_instruction_child, [genai_grounding_tool], message, history_list, sender, images, reply_message)
+    reply = get_gemini_result(genai_system_instruction_child, genai_tools, message, history_list, sender, images, reply_message)
 
     save_history_from_cache(room, "child")
     return reply
@@ -313,7 +385,7 @@ def message_gemini_smart(message, sender, room, images: List[str] = None, reply_
         return "네, 말씀하십시오."
     history_list = load_history_to_cache(room, "smart")
 
-    reply = get_gemini_result(genai_system_instruction_smart, [genai_grounding_tool], message, history_list, sender, images, reply_message)
+    reply = get_gemini_result(genai_system_instruction_smart, genai_tools, message, history_list, sender, images, reply_message)
 
     save_history_from_cache(room, "smart")
     return reply

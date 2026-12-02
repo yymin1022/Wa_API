@@ -17,7 +17,6 @@ from models import ReplyMessage, WaMessage
 dotenv.load_dotenv()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "gemini_api_key")
 GEMINI_MODEL_NAME = os.environ.get("GEMINI_MODEL_NAME", "gemini-2.5-flash")
-GEMINI_MODEL_TEMPERATURE = float(os.environ.get("GEMINI_MODEL_TEMPERATURE", 0.5))
 GEMINI_MODEL_THINKING_BUDGET = int(os.environ.get("GEMINI_MODEL_THINKING_BUDGET", 256))
 GEMINI_MAX_HISTORY_LENGTH = int(os.environ.get("GEMINI_MAX_HISTORY_LENGTH", 4))
 CACHE_EXPIRATION_SECONDS = int(os.environ.get("GEMINI_CACHE_EXPIRATION_SECONDS", 600)) # Default 10 minutes
@@ -268,7 +267,6 @@ def get_gemini_result(instruction: str, tools: list, message: str, history: list
 
     config = types.GenerateContentConfig(
         system_instruction = instruction,
-        temperature = GEMINI_MODEL_TEMPERATURE,
         thinking_config = types.ThinkingConfig(thinking_budget = GEMINI_MODEL_THINKING_BUDGET),
         tools = tools
     )
